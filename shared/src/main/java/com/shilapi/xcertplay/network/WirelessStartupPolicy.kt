@@ -15,6 +15,13 @@ object WirelessStartupPolicy {
      * before any connection. TCP keepalive's 20s peer-health deadline does not fail bring-up.
      */
     const val SETUP_SESSION_WAIT_MILLIS = 5_000L
+
+    /**
+     * RFCOMM closed after CarPlayStartSession (0x4301) and before the phone's AirPlay TCP.
+     * The phone often joins Wi-Fi and opens that TCP within a second. This wait is only for
+     * that gap. A TCP that is already accepted still uses [SETUP_SESSION_WAIT_MILLIS].
+     */
+    const val START_SESSION_TCP_WAIT_MILLIS = 2_000L
     const val MAX_STARTUP_RETRIES = 5
     const val STABLE_SESSION_MILLIS = 60_000L
 }

@@ -96,8 +96,32 @@ class WirelessHandoffTest {
         val handshake = WirelessAirPlayHandshake()
         handshake.begin(1)
         handshake.noteStartSession(1)
+        assertTrue(handshake.reachedStartSession(1))
+        assertFalse(handshake.reachedPhoneTcp(1))
         assertFalse(handshake.reachedSessionSetup(1))
+        // SETUP/TCP flags stay false. The catch uses reachedStartSession for its own 2s watch.
         assertFalse(eofKept(handshake, 1))
+    }
+
+    @Test
+    fun startSessionBeforePhoneTcpIsOnlyThisGeneration() {
+        val handshake = WirelessAirPlayHandshake()
+        handshake.begin(1)
+        assertFalse(handshake.reachedStartSession(1))
+        handshake.noteStartSession(1)
+        assertTrue(handshake.reachedStartSession(1))
+        handshake.noteStartSession(2)
+        assertTrue(handshake.reachedStartSession(1))
+        handshake.begin(2)
+        assertFalse(handshake.reachedStartSession(1))
+        assertFalse(handshake.reachedStartSession(2))
+    }
+
+    @Test
+    fun startSessionTcpWaitIsTwoSecondsAndSetupWaitStaysFive() {
+        assertEquals(2_000L, WirelessStartupPolicy.START_SESSION_TCP_WAIT_MILLIS)
+        assertEquals(5_000L, WirelessStartupPolicy.SETUP_SESSION_WAIT_MILLIS)
+        assertTrue(WirelessStartupPolicy.START_SESSION_TCP_WAIT_MILLIS < WirelessStartupPolicy.SETUP_SESSION_WAIT_MILLIS)
     }
 
     @Test

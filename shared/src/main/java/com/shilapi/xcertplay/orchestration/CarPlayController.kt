@@ -160,9 +160,10 @@ internal fun isWirelessHandoffInProgress(
  * never returns [Iap2WirelessControlTerminal.CHANNEL_CLOSED]. Once an AirPlay session is
  * up, a frame has rendered, this generation has received the phone's session SETUP, or this
  * generation has sent CarPlayStartSession and accepted the phone's TCP connection. The iPhone
- * often closes RFCOMM in the few milliseconds before SETUP is parsed. Before any of those, the
- * bring-up failure path still runs. A keep-alive that is still waiting for the session is
- * provisional: the caller must fail the generation if no session arrives.
+ * often closes RFCOMM in the few milliseconds before SETUP is parsed. StartSession alone is
+ * not enough for this function: the caller keeps a short TCP watch in that case. Before any
+ * of those, the bring-up failure path still runs. A keep-alive that is still waiting for the
+ * session is provisional: the caller must fail the generation if no session arrives.
  */
 internal fun isRfcommEofAfterAirPlaySession(
     error: Throwable,
@@ -1725,20 +1726,24 @@ class CarPlayController(
                 return
             }
             // EOF throws instead of returning CHANNEL_CLOSED. After a session, a rendered
-            // frame, or this generation's deviceID SETUP, keep the Wi-Fi tunnel. wirelessActiveReported
-            // stays on its existing post-handoff path, and an early EOF still fails below.
+            // frame, this generation's deviceID SETUP, the phone's TCP, or CarPlayStartSession,
+            // keep the Wi-Fi tunnel. StartSession alone waits for TCP. An earlier EOF still fails.
             val sessionActive = activeSession != null
             val frameRendered = wirelessConnectionProof.hasRenderedFrame(generation)
             val airPlaySetupReached = wirelessAirPlayHandshake.reachedSessionSetup(generation)
             val phoneTcpReached = wirelessAirPlayHandshake.reachedPhoneTcp(generation)
+            val startSessionReached = wirelessAirPlayHandshake.reachedStartSession(generation)
+            val rfcommEnded = error is IOException && error.message?.contains("iAP2 link ended") == true
             if (
                 !wirelessActiveReported.get() &&
-                isRfcommEofAfterAirPlaySession(
-                    error,
-                    sessionActive = sessionActive,
-                    frameRendered = frameRendered,
-                    airPlaySetupReached = airPlaySetupReached,
-                    phoneTcpReached = phoneTcpReached,
+                (
+                    isRfcommEofAfterAirPlaySession(
+                        error,
+                        sessionActive = sessionActive,
+                        frameRendered = frameRendered,
+                        airPlaySetupReached = airPlaySetupReached,
+                        phoneTcpReached = phoneTcpReached,
+                    ) || (startSessionReached && rfcommEnded)
                 )
             ) {
                 if (sessionActive || frameRendered) {
@@ -1752,12 +1757,23 @@ class CarPlayController(
                             "keeping the Wi-Fi AirPlay tunnel alive pending session",
                     )
                     armSetupKeepAlive(generation)
-                } else {
+                } else if (phoneTcpReached) {
                     debugLog(
                         "wireless RFCOMM ended after the phone's AirPlay TCP; " +
                             "keeping the Wi-Fi AirPlay tunnel alive pending SETUP",
                     )
                     armSetupKeepAlive(generation)
+                } else {
+                    debugLog(
+                        "wireless RFCOMM ended after CarPlayStartSession; " +
+                            "keeping the Wi-Fi AirPlay tunnel alive pending TCP",
+                    )
+                    armSetupKeepAlive(
+                        generation,
+                        waitMillis = WirelessStartupPolicy.START_SESSION_TCP_WAIT_MILLIS,
+                        timeoutDetail = "wireless AirPlay TCP did not arrive after CarPlayStartSession",
+                        failureMessage = "Wireless CarPlay phone TCP did not arrive after CarPlayStartSession",
+                    )
                 }
                 return
             }
@@ -1974,10 +1990,17 @@ class CarPlayController(
     }
 
     /**
-     * SETUP arrived and RFCOMM already ended, but RECORD has not. [FirstTcpWatchdog] has already
-     * stopped at the TCP accept, and TCP keepalive does not call [fail]. This deadline does.
+     * RFCOMM already ended and the phone's AirPlay side may still be coming up.
+     * [FirstTcpWatchdog] stops once TCP is accepted, and TCP keepalive does not call [fail].
+     * This deadline does. Callers that already accepted TCP use [WirelessStartupPolicy.SETUP_SESSION_WAIT_MILLIS].
+     * The StartSession-only branch passes [WirelessStartupPolicy.START_SESSION_TCP_WAIT_MILLIS].
      */
-    private fun armSetupKeepAlive(generation: Int) {
+    private fun armSetupKeepAlive(
+        generation: Int,
+        waitMillis: Long = WirelessStartupPolicy.SETUP_SESSION_WAIT_MILLIS,
+        timeoutDetail: String = "wireless AirPlay SETUP did not reach a session",
+        failureMessage: String = "Wireless CarPlay AirPlay SETUP did not reach a session",
+    ) {
         cancelSetupKeepAlive()
         val watch = SetupKeepAliveWatch(generation)
         watch.arm()
@@ -1990,12 +2013,9 @@ class CarPlayController(
                 frameRendered = wirelessConnectionProof.hasRenderedFrame(generation),
             )
             if (!failed) return@Runnable
-            debugLog(
-                "wireless AirPlay SETUP did not reach a session within " +
-                    "${WirelessStartupPolicy.SETUP_SESSION_WAIT_MILLIS}ms",
-            )
+            debugLog("$timeoutDetail within ${waitMillis}ms")
             Thread(
-                { failSetupKeepAlive(generation, "Wireless CarPlay AirPlay SETUP did not reach a session") },
+                { failSetupKeepAlive(generation, failureMessage) },
                 "diplay-setup-session-timeout",
             ).apply {
                 isDaemon = true
@@ -2003,7 +2023,7 @@ class CarPlayController(
             }
         }
         setupKeepAliveTask = task
-        mainHandler.postDelayed(task, WirelessStartupPolicy.SETUP_SESSION_WAIT_MILLIS)
+        mainHandler.postDelayed(task, waitMillis)
     }
 
     private fun cancelSetupKeepAlive() {
