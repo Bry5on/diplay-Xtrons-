@@ -16,6 +16,10 @@ internal object GocHandsfree {
     const val DISCONNECT = "AT#CD\r\n"
     const val RECONNECT = "AT#CC\r\n"
     const val QUERY = "AT#CY\r\n"
+    /** OVC3860 query of A2DP status. The module answers MU1 through MU5. */
+    const val QUERY_A2DP = "AT#MV\r\n"
+    /** OVC3860 disconnect from the AV source. The module answers MY. Does not drop HFP or the pairing. */
+    const val DISCONNECT_A2DP = "AT#MJ\r\n"
     val NODES = listOf("/dev/BT_serial", "/dev/ttyBT0", "/dev/ttyS1")
 
     private val atCommand = Regex("""(?i)AT#[A-Za-z0-9]*""")
@@ -23,7 +27,7 @@ internal object GocHandsfree {
         """(?i)(?:^|[\r\n])\s*(MW[0-9A-Z./]{4,}|IA|IV|II|MG[1-6])\s*(?:$|[\r\n])""",
     )
     private val statusWord = Regex(
-        """(?i)(?:^|[\r\n])\s*(IA|IV|II|MG[1-6]|MU[1-5]|SC|SD|IS|MF)\s*(?:$|[\r\n])""",
+        """(?i)(?:^|[\r\n])\s*(IA|IV|II|MG[1-6]|MU[1-5]|MY|SC|SD|IS|MF)\s*(?:$|[\r\n])""",
     )
 
     data class ChannelMatch(val token: String, val reason: String, val allowsWrite: Boolean)
@@ -64,6 +68,13 @@ internal object GocHandsfree {
         identified -> "status-only"
         else -> "no-command-channel"
     }
+
+    private val a2dpStatus = Regex("""(?i)(?:^|[\r\n\s])(MU[1-5])(?=$|[\r\n\s])""")
+    private val a2dpDown = Regex("""(?i)(?:^|[\r\n\s])MY(?=$|[\r\n\s])""")
+
+    fun a2dpStatus(sample: String): String? = a2dpStatus.find(sample)?.groupValues?.get(1)?.uppercase()
+
+    fun a2dpDisconnected(sample: String): Boolean = a2dpDown.containsMatchIn(sample)
 
     fun hfpDown(sample: String): Boolean = hfpDown.containsMatchIn(sample)
 

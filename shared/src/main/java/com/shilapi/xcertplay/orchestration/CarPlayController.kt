@@ -2753,6 +2753,7 @@ class CarPlayController(
                 onDiagnostic = { debugLog("generation=$generation $it") },
                 isCancelled = { isStaleWirelessRun(generation) },
                 preferredInterface = config.manualHotspotInterface,
+                carPlayConnected = { activeSession != null },
             )
         }
         synchronized(wirelessResourceLock) {

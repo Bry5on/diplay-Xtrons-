@@ -122,6 +122,7 @@ object BluetoothAudioGate {
             this.wireless = wireless
             phone = phoneAddress?.trim()?.takeIf { it.isNotEmpty() }
             if (!wireless) bootstrapReleased = true
+            BluetoothModuleSerial.setA2dpReleaseWanted(BluetoothAudioPreference.enabled(app))
             BluetoothModuleSerial.start(
                 BluetoothAudioPreference.disconnectHandsfree(app),
                 ::publish,
@@ -254,6 +255,7 @@ object BluetoothAudioGate {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         BluetoothAudioPreference.setEnabled(context, enabled)
+        BluetoothModuleSerial.setA2dpReleaseWanted(enabled)
         val app = context.applicationContext
         worker.execute {
             appContext = app

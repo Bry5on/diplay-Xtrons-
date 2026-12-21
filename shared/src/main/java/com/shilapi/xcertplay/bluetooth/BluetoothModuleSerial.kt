@@ -21,6 +21,7 @@ internal object BluetoothModuleSerial {
     private val running = AtomicBoolean(false)
     private val commandsAllowed = AtomicBoolean(false)
     private val disconnectWanted = AtomicBoolean(false)
+    private val a2dpWanted = AtomicBoolean(false)
     private var reader: Thread? = null
     private var log: (String) -> Unit = {}
 
@@ -31,6 +32,10 @@ internal object BluetoothModuleSerial {
         disconnectSends.set(0)
         restored.set(false)
         command.set(null)
+        a2dpStep = 0
+        a2dpSentAt = 0L
+        a2dpReply = null
+        a2dpSkipLogged = false
         lastNodeConfirmed = false
         val thread = Thread(::loop, "diplay-goc-serial").apply { isDaemon = true }
         reader = thread
@@ -43,6 +48,11 @@ internal object BluetoothModuleSerial {
 
     fun setDisconnectWanted(wanted: Boolean) {
         disconnectWanted.set(wanted)
+    }
+
+    /** Keep audio in CarPlay. The A2DP query and disconnect wait for the same quiet window as AT#CD. */
+    fun setA2dpReleaseWanted(wanted: Boolean) {
+        a2dpWanted.set(wanted)
     }
 
     fun restore(force: Boolean) {
@@ -83,6 +93,7 @@ internal object BluetoothModuleSerial {
         reader?.join(2_500)
         reader = null
         commandsAllowed.set(false)
+        a2dpWanted.set(false)
         command.set(null)
     }
 
@@ -92,6 +103,10 @@ internal object BluetoothModuleSerial {
     private val restored = AtomicBoolean(false)
     @Volatile private var lastNode: String? = null
     @Volatile private var lastNodeConfirmed = false
+    @Volatile private var a2dpStep = 0
+    @Volatile private var a2dpSentAt = 0L
+    @Volatile private var a2dpReply: String? = null
+    @Volatile private var a2dpSkipLogged = false
 
     private fun loop() {
         val opens = GocHandsfree.NODES.map { path -> openRead(path) }
@@ -146,6 +161,8 @@ internal object BluetoothModuleSerial {
                             }
                         }
                         if (opened.node == identified) {
+                            GocHandsfree.a2dpStatus(sample)?.let { a2dpReply = it }
+                            if (GocHandsfree.a2dpDisconnected(sample)) a2dpReply = "MY"
                             if (cycle.sends > 0 && !replyLogged && GocHandsfree.hfpDown(sample)) {
                                 publish("Bluetooth module serial: hfp-disconnect reply=down")
                                 replyLogged = true
@@ -169,6 +186,7 @@ internal object BluetoothModuleSerial {
                     publish("Bluetooth module serial: hfp-disconnect deferred reason=$why")
                     deferLogged = true
                 }
+                advanceA2dp(identified, writeAllowed)
                 maybeSend(identified, writeAllowed, cycle, writeFailures, commandSkipLogged) { sentAt, failed, skipped ->
                     if (sentAt > 0L) {
                         disconnectSentAt = sentAt
@@ -194,6 +212,49 @@ internal object BluetoothModuleSerial {
             }
         } finally {
             openFds.forEach { runCatching { Os.close(it.fd) } }
+        }
+    }
+
+    /**
+     * One AT#MV, then one AT#MJ. Both wait until the node has spoken the command set and the
+     * radio cycle is over. A missing reply is logged and the sequence still finishes once.
+     */
+    private fun advanceA2dp(identified: String?, writeAllowed: Boolean) {
+        if (!a2dpWanted.get() || a2dpStep >= 3) return
+        if (!commandsAllowed.get() || identified == null || !writeAllowed) {
+            if (a2dpWanted.get() && commandsAllowed.get() && identified != null && !writeAllowed && !a2dpSkipLogged) {
+                publish("Bluetooth module serial: a2dp-release skipped reason=status-only")
+                a2dpSkipLogged = true
+            }
+            return
+        }
+        val waited = a2dpSentAt > 0L && System.nanoTime() - a2dpSentAt > 2_000_000_000L
+        if (a2dpStep == 0) {
+            if (!writeCommand(identified, GocHandsfree.QUERY_A2DP, "a2dp-query")) {
+                publish("Bluetooth module serial: a2dp-query reply=unconfirmed")
+                a2dpStep = 3
+                return
+            }
+            a2dpStep = 1
+            a2dpSentAt = System.nanoTime()
+            a2dpReply = null
+            return
+        }
+        if (a2dpStep == 1 && (a2dpReply?.startsWith("MU") == true || waited)) {
+            publish("Bluetooth module serial: a2dp-query reply=${a2dpReply ?: "unconfirmed"}")
+            if (!writeCommand(identified, GocHandsfree.DISCONNECT_A2DP, "a2dp-disconnect")) {
+                publish("Bluetooth module serial: a2dp-disconnect reply=unconfirmed")
+                a2dpStep = 3
+                return
+            }
+            a2dpStep = 2
+            a2dpSentAt = System.nanoTime()
+            a2dpReply = null
+            return
+        }
+        if (a2dpStep == 2 && (a2dpReply == "MY" || a2dpReply?.startsWith("MU") == true || waited)) {
+            publish("Bluetooth module serial: a2dp-disconnect reply=${a2dpReply ?: "unconfirmed"}")
+            a2dpStep = 3
         }
     }
 

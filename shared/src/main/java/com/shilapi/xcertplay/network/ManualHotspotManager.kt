@@ -35,6 +35,7 @@ class ManualHotspotManager(
     private val onDiagnostic: (String) -> Unit = {},
     private val isCancelled: () -> Boolean = { false },
     private val preferredInterface: String? = null,
+    private val carPlayConnected: () -> Boolean = { false },
 ) : WirelessHotspotManager {
     private val appContext = context.applicationContext
     private val interfaces = ManualHotspotInterfaces(appContext, onDiagnostic, preferredInterface)
@@ -90,22 +91,7 @@ class ManualHotspotManager(
         validateApConfiguration(apConfiguration)
 
         // 只在候选证据变化时记录，避免每 250ms 重复输出。
-        val selected = ManualHotspotReadiness(
-            sample = {
-                interfaces.sample().also { snapshot ->
-                    val messages = mutableListOf<String>()
-                    selectHotspotInterface(snapshot, messages::add)
-                    if (messages != lastSampleLog) {
-                        messages.forEach(onDiagnostic)
-                        lastSampleLog = messages
-                    }
-                }
-            },
-            cancelled = { closed || isCancelled() },
-            pause = { millis -> synchronized(waitLock) { if (!closed && !isCancelled()) waitLock.wait(millis) } },
-            log = {},
-            configuredInterface = preferredInterface,
-        ).await(timeoutMillis)
+        val selected = awaitHotspot(timeoutMillis)
         confirmed = selected
         onDiagnostic("hotspot interface confirmed iface=${selected.name} index=${selected.index} atNs=${System.nanoTime()}")
         val network = NetworkInterface.getByName(selected.name)
@@ -169,6 +155,79 @@ class ManualHotspotManager(
             },
             backend = WirelessHotspotBackend.MANUAL_HOTSPOT,
         )
+    }
+
+    private var bounced = false
+
+    private fun sampleLogged(): HotspotNetworkSnapshot =
+        interfaces.sample().also { snapshot ->
+            val messages = mutableListOf<String>()
+            selectHotspotInterface(snapshot, messages::add)
+            if (messages != lastSampleLog) {
+                messages.forEach(onDiagnostic)
+                lastSampleLog = messages
+            }
+        }
+
+    private fun awaitHotspot(timeoutMillis: Long): HotspotSelection {
+        fun ready(budget: Long) = ManualHotspotReadiness(
+            sample = { sampleLogged() },
+            cancelled = { closed || isCancelled() },
+            pause = { millis -> synchronized(waitLock) { if (!closed && !isCancelled()) waitLock.wait(millis) } },
+            log = {},
+            configuredInterface = preferredInterface,
+        ).await(budget)
+        return try {
+            ready(timeoutMillis)
+        } catch (failure: WirelessStartupException) {
+            if (failure.reason != WirelessStartupFailure.HOTSPOT_NOT_READY) throw failure
+            val snapshot = interfaces.sample()
+            val wedged = HotspotBouncePolicy.wedged(snapshot, CarHotspotStatus.isEnabled(appContext))
+            if (!HotspotBouncePolicy.shouldBounce(wedged, bounced, carPlayConnected())) throw failure
+            bounced = true
+            onDiagnostic("hotspot bounce: wlan0 stayed interface_down while tethered; stopping tethering once")
+            val stopped = stopTetheringOnce()
+            onDiagnostic("hotspot bounce: stop result=$stopped")
+            val started = CarHotspotTethering.enable(
+                appContext,
+                isCancelled = { closed || isCancelled() },
+                timeoutMillis = WirelessStartupPolicy.HOTSPOT_READY_MILLIS,
+                log = onDiagnostic,
+            )
+            onDiagnostic("hotspot bounce: start result=${started.diagnostic}")
+            try {
+                val selected = ready(WirelessStartupPolicy.HOTSPOT_READY_MILLIS)
+                onDiagnostic("hotspot bounce: wlan0 up=true iface=${selected.name} index=${selected.index}")
+                selected
+            } catch (again: Exception) {
+                val up = interfaces.sample().interfaces.any { it.name == "wlan0" && it.up }
+                onDiagnostic("hotspot bounce: wlan0 up=$up")
+                throw again
+            }
+        }
+    }
+
+    private fun stopTetheringOnce(): Boolean {
+        if (PlatformTetheringStop.stop(appContext, onDiagnostic)) return waitUntilHotspotOff()
+        val adbStopped = runCatching {
+            val adb = com.shilapi.xcertplay.adb.LocalAdb(com.shilapi.xcertplay.adb.AdbKeys.load(appContext))
+            adb.use {
+                if (it.connect(mayAsk = false) != com.shilapi.xcertplay.adb.LocalAdb.Access.READY) return@use false
+                val reply = it.shell("cmd connectivity stop-tethering wifi", 5_000)
+                onDiagnostic("hotspot bounce: ADB stop reply=${reply?.lineSequence()?.firstOrNull()?.take(80) ?: "none"}")
+                true
+            }
+        }.getOrDefault(false)
+        return adbStopped && waitUntilHotspotOff()
+    }
+
+    private fun waitUntilHotspotOff(): Boolean {
+        val deadline = System.nanoTime() + 4_000_000_000L
+        while (System.nanoTime() < deadline && !closed && !isCancelled()) {
+            if (CarHotspotStatus.isEnabled(appContext) == false) return true
+            synchronized(waitLock) { waitLock.wait(250) }
+        }
+        return CarHotspotStatus.isEnabled(appContext) == false
     }
 
     override fun validateReady() {
