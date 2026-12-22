@@ -27,21 +27,22 @@ internal class HotspotBounceSession(
         val nodes = mutableListOf<Pair<HotspotSwitchMatch.Node, AccessibilityNodeInfo>>()
         collect(root, parentText = "", nodes)
         val snapshots = nodes.map { it.first }
+        val title = screenTitle(root, snapshots)
         lastDump = HotspotSwitchMatch.dump(
             root.packageName?.toString(),
             root.className?.toString(),
-            root.text?.toString() ?: root.contentDescription?.toString(),
+            title,
             snapshots,
         )
         when (phase) {
             Phase.FIND_OFF -> {
-                val match = HotspotSwitchMatch.uniqueChecked(snapshots)
+                val match = HotspotSwitchMatch.uniqueChecked(title, snapshots)
                 if (match == null) {
                     // Give the settings window a moment to finish drawing before deciding.
                     if (firstSeenAt == 0L) firstSeenAt = SystemClock.uptimeMillis()
                     if (SystemClock.uptimeMillis() - firstSeenAt < 1_500L) return
                     log(lastDump ?: "hotspot bounce: settings window had no nodes")
-                    log("hotspot bounce: no unique checked hotspot switch; clicked nothing")
+                    log("hotspot bounce: hotspot screen or unique master switch missing; clicked nothing")
                     finish(false)
                     return
                 }
@@ -68,7 +69,7 @@ internal class HotspotBounceSession(
                     finish(true)
                     return
                 }
-                val match = HotspotSwitchMatch.uniqueUnchecked(snapshots) ?: return
+                val match = HotspotSwitchMatch.uniqueUnchecked(title, snapshots) ?: return
                 val target = nodes.first { it.first == match }.second
                 if (!click(target)) {
                     log("hotspot bounce: hotspot switch click ON failed")
@@ -95,6 +96,17 @@ internal class HotspotBounceSession(
         if (succeeded.get()) return
         if (!sawSettings) log("hotspot bounce: settings window never appeared")
         lastDump?.let(log)
+    }
+
+    private fun screenTitle(root: AccessibilityNodeInfo, nodes: List<HotspotSwitchMatch.Node>): String? {
+        val rootTitle = root.text?.toString() ?: root.contentDescription?.toString()
+        if (!rootTitle.isNullOrBlank()) return rootTitle
+        return nodes.mapNotNull { it.text ?: it.contentDescription }
+            .firstOrNull { text ->
+                val normalized = text.lowercase().replace('\u2011', '-')
+                normalized.contains("wi-fi hotspot") || normalized.contains("wifi hotspot") ||
+                    normalized.contains("portable hotspot")
+            }
     }
 
     private fun finish(ok: Boolean) {

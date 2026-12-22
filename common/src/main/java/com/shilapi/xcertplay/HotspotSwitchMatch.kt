@@ -1,16 +1,22 @@
 package com.shilapi.xcertplay
 
 /**
- * Picks at most one hotspot switch. A parent Wi-Fi page with no unique checked match is left
- * untouched so the bounce can log the layout instead of guessing.
+ * Picks the AOSP Wi-Fi hotspot master switch. The SwitchBar itself is often labeled only
+ * On or Off; the screen title carries "Wi-Fi hotspot". A parent menu, or more than one
+ * master switch, is left untouched.
  */
 internal object HotspotSwitchMatch {
-    private val LABELS = listOf("wi-fi hotspot", "wifi hotspot", "portable hotspot", "hotspot")
-    private val PREFERRED_IDS = setOf(
+    private val SCREEN_TITLES = listOf("wi-fi hotspot", "wifi hotspot", "portable hotspot")
+    private val SWITCH_WIDGET_IDS = setOf(
         "com.android.settings:id/switch_widget",
         "android:id/switch_widget",
         "com.android.settings:id/switchWidget",
     )
+    private val SWITCH_BAR_IDS = setOf(
+        "com.android.settings:id/switch_bar",
+        "android:id/switch_bar",
+    )
+    private val ON_OFF = setOf("on", "off")
 
     data class Node(
         val viewId: String?,
@@ -24,9 +30,17 @@ internal object HotspotSwitchMatch {
         val rowText: String,
     )
 
-    fun uniqueChecked(nodes: List<Node>): Node? = unique(nodes, checked = true)
+    fun hotspotScreen(title: String?, nodes: List<Node>): Boolean {
+        val haystack = normalize(
+            listOfNotNull(title).plus(nodes.flatMap { listOfNotNull(it.text, it.contentDescription, it.rowText) })
+                .joinToString(" "),
+        )
+        return SCREEN_TITLES.any { haystack.contains(it) }
+    }
 
-    fun uniqueUnchecked(nodes: List<Node>): Node? = unique(nodes, checked = false)
+    fun uniqueChecked(title: String?, nodes: List<Node>): Node? = uniqueMaster(title, nodes, checked = true)
+
+    fun uniqueUnchecked(title: String?, nodes: List<Node>): Node? = uniqueMaster(title, nodes, checked = false)
 
     fun dump(packageName: String?, className: String?, title: String?, nodes: List<Node>, limit: Int = 24): String {
         val shown = nodes.take(limit).joinToString(" | ") { node ->
@@ -44,16 +58,34 @@ internal object HotspotSwitchMatch {
         return "hotspot bounce: settings window package=${packageName ?: "none"} class=${className ?: "none"} title=${compact(title)} nodes=$shown$extra"
     }
 
-    private fun unique(nodes: List<Node>, checked: Boolean): Node? {
-        val matches = nodes.filter { it.checkable && it.enabled && it.checked == checked && hotspotRow(it) }
-        val preferred = matches.filter { it.viewId in PREFERRED_IDS }
-        val chosen = if (preferred.size == 1) preferred else matches
-        return chosen.singleOrNull()
+    private fun uniqueMaster(title: String?, nodes: List<Node>, checked: Boolean): Node? {
+        if (!hotspotScreen(title, nodes)) return null
+        val widgets = nodes.filter { it.viewId in SWITCH_WIDGET_IDS && it.enabled && it.checked == checked }
+        if (widgets.size == 1) return widgets.single()
+        if (widgets.size > 1) return null
+        val bars = nodes.filter { it.viewId in SWITCH_BAR_IDS && it.enabled && switchState(it) == checked }
+        if (bars.size == 1) return bars.single()
+        if (bars.size > 1) return null
+        val switches = nodes.filter { masterSwitch(it) && it.enabled && it.checked == checked }
+        return switches.singleOrNull()
     }
 
-    private fun hotspotRow(node: Node): Boolean {
-        val haystack = normalize(listOfNotNull(node.text, node.contentDescription, node.rowText).joinToString(" "))
-        return LABELS.any { label -> haystack.contains(label) }
+    private fun masterSwitch(node: Node): Boolean {
+        if (!node.checkable) return false
+        val kind = node.className?.substringAfterLast('.').orEmpty()
+        if (kind != "Switch" && kind != "SwitchBar" && kind != "ToggleSwitch") return false
+        val label = normalize(listOfNotNull(node.text, node.contentDescription, node.rowText).joinToString(" "))
+        return ON_OFF.any { label.split(' ').contains(it) } || SCREEN_TITLES.any { label.contains(it) }
+    }
+
+    private fun switchState(node: Node): Boolean? {
+        if (node.checkable) return node.checked
+        val label = normalize(listOfNotNull(node.text, node.contentDescription, node.rowText).joinToString(" "))
+        return when {
+            label.split(' ').contains("off") -> false
+            label.split(' ').contains("on") -> true
+            else -> null
+        }
     }
 
     private fun normalize(value: String): String =
