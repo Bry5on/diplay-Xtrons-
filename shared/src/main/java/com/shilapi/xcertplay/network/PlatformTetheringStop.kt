@@ -17,7 +17,7 @@ internal object PlatformTetheringStop {
     private const val TETHERING_WIFI = 0
 
     fun stop(context: Context, log: (String) -> Unit): Boolean {
-        val exempted = PlatformTetheringStart.exemptHiddenApis()
+        val exempted = PlatformTetheringStart.exemptHiddenApis(PlatformTetheringStart.STOP_HIDDEN_API_EXEMPTIONS)
         log("car hotspot stop: hidden API exemption=$exempted")
         var accepted = false
         accepted = stopWithTetheringManager(context, log) || accepted

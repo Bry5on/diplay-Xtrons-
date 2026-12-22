@@ -17,6 +17,8 @@ class PlatformTetheringStopTest {
         PlatformTetheringStop.stop(RuntimeEnvironment.getApplication(), logs::add)
         val text = logs.joinToString("\n")
         assertTrue(text.contains("hidden API exemption="))
+        assertTrue(PlatformTetheringStart.STOP_HIDDEN_API_EXEMPTIONS.contains("Landroid/net/TetheringManager"))
+        assertTrue(PlatformTetheringStart.STOP_HIDDEN_API_EXEMPTIONS.contains("Landroid/net/wifi/WifiManager;->stopSoftAp"))
         assertTrue(
             text.contains("TetheringManager") ||
                 text.contains("IConnectivityManager") ||
