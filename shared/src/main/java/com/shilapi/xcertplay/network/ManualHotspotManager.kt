@@ -8,6 +8,8 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Looper
 import android.util.Log
+import com.shilapi.xcertplay.adb.AdbKeys
+import com.shilapi.xcertplay.adb.LocalAdb
 import com.shilapi.xcertplay.orchestration.ConnectionFailureCause
 import com.shilapi.xcertplay.orchestration.ManualHotspotBand
 import com.shilapi.xcertplay.orchestration.ManualHotspotSecurity
@@ -188,13 +190,7 @@ class ManualHotspotManager(
             onDiagnostic("hotspot bounce: wlan0 stayed interface_down while tethered; stopping tethering once")
             val stopped = stopTetheringOnce()
             onDiagnostic("hotspot bounce: stop result=$stopped")
-            val started = CarHotspotTethering.enable(
-                appContext,
-                isCancelled = { closed || isCancelled() },
-                timeoutMillis = WirelessStartupPolicy.HOTSPOT_READY_MILLIS,
-                log = onDiagnostic,
-            )
-            onDiagnostic("hotspot bounce: start result=${started.diagnostic}")
+            restartAfterBounce(stopped)
             try {
                 val selected = ready(WirelessStartupPolicy.HOTSPOT_READY_MILLIS)
                 onDiagnostic("hotspot bounce: wlan0 up=true iface=${selected.name} index=${selected.index}")
@@ -208,17 +204,50 @@ class ManualHotspotManager(
     }
 
     private fun stopTetheringOnce(): Boolean {
-        if (PlatformTetheringStop.stop(appContext, onDiagnostic)) return waitUntilHotspotOff()
-        val adbStopped = runCatching {
-            val adb = com.shilapi.xcertplay.adb.LocalAdb(com.shilapi.xcertplay.adb.AdbKeys.load(appContext))
+        if (PlatformTetheringStop.stop(appContext, onDiagnostic) && waitUntilHotspotOff()) return true
+        return runCatching {
+            val adb = LocalAdb(AdbKeys.load(appContext))
             adb.use {
-                if (it.connect(mayAsk = false) != com.shilapi.xcertplay.adb.LocalAdb.Access.READY) return@use false
-                val reply = it.shell("cmd connectivity stop-tethering wifi", 5_000)
-                onDiagnostic("hotspot bounce: ADB stop reply=${reply?.lineSequence()?.firstOrNull()?.take(80) ?: "none"}")
-                true
+                HotspotAdbBounce.stopIfReady(
+                    access = it.connect(mayAsk = false),
+                    stop = { it.shell(CarHotspotStartMain.stopCommand(appContext.applicationInfo.sourceDir), 12_000) },
+                    waitUntilOff = { waitUntilHotspotOff() },
+                    log = onDiagnostic,
+                )
             }
         }.getOrDefault(false)
-        return adbStopped && waitUntilHotspotOff()
+    }
+
+    private fun restartAfterBounce(stopped: Boolean) {
+        val off = stopped && CarHotspotStatus.isEnabled(appContext) == false
+        if (!off) {
+            HotspotAdbBounce.restartIfOff(off = false, access = LocalAdb.Access.READY, start = { false }, log = onDiagnostic)
+            return
+        }
+        runCatching {
+            val adb = LocalAdb(AdbKeys.load(appContext))
+            adb.use {
+                val access = it.connect(mayAsk = false)
+                val deadline = System.nanoTime() + WirelessStartupPolicy.HOTSPOT_READY_MILLIS * 1_000_000L
+                HotspotAdbBounce.restartIfOff(
+                    off = true,
+                    access = access,
+                    start = {
+                        CarHotspotAdbFallback.start(
+                            deadline,
+                            cancelled = { closed || isCancelled() },
+                            state = { CarHotspotStatus.isEnabled(appContext) },
+                            shell = adb::shell,
+                            log = onDiagnostic,
+                            helper = CarHotspotStartMain.command(appContext.applicationInfo.sourceDir),
+                        )
+                    },
+                    log = onDiagnostic,
+                )
+            }
+        }.onFailure {
+            onDiagnostic("hotspot bounce: ADB restart result=false")
+        }
     }
 
     private fun waitUntilHotspotOff(): Boolean {

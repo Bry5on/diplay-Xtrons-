@@ -24,10 +24,14 @@ import kotlin.system.exitProcess
  * exception, keeping the car's saved configuration and rewriting only DiPlay's passphrase (and a
  * 5 GHz request) on Android 11+ (see CarHotspotConfigWrite), and
  * prints only the protocol line. Android 7.0–10 call
- * IConnectivityManager; Android 11 moved tethering to TetheringManager.
+ * IConnectivityManager; Android 11 moved tethering to TetheringManager. The "stop" subcommand
+ * stops Wi-Fi tethering the same way: TetheringManager when the tethering service exists,
+ * otherwise IConnectivityManager.
  */
 object CarHotspotStartMain {
     internal const val HEADER = "DIPLAY_HOTSPOT_START_V1"
+    internal const val STOP_HEADER = "DIPLAY_HOTSPOT_STOP_V1"
+    private const val STOP_COMMAND = "stop"
     internal const val APCONFIG_HEADER = "DIPLAY_HOTSPOT_APCONFIG_V1"
     internal const val APCONFIG_READ_HEADER = "DIPLAY_HOTSPOT_APCONFIG_READ_V1"
     private const val APCONFIG_COMMAND = "apconfig"
@@ -41,6 +45,7 @@ object CarHotspotStartMain {
     @JvmStatic fun main(args: Array<String>) {
         val apConfig = args.firstOrNull() == APCONFIG_COMMAND
         val apConfigRead = args.firstOrNull() == APCONFIG_READ_COMMAND
+        val stop = args.firstOrNull() == STOP_COMMAND
         // A stuck Binder call must not leave a privileged helper running.
         Thread({ Thread.sleep(DEADLINE_MS); exitProcess(2) }, "hotspot-start-helper-deadline")
             .apply { isDaemon = true; start() }
@@ -48,6 +53,7 @@ object CarHotspotStartMain {
             when {
                 apConfig -> apConfig(args.drop(1).toTypedArray())
                 apConfigRead -> apConfigRead()
+                stop -> stopTethering()
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> startWithTetheringManager()
                 else -> startWithConnectivity()
             }
@@ -57,6 +63,7 @@ object CarHotspotStartMain {
         val header = when {
             apConfigRead -> APCONFIG_READ_HEADER
             apConfig -> APCONFIG_HEADER
+            stop -> STOP_HEADER
             else -> HEADER
         }
         println("$header|$result")
@@ -176,6 +183,44 @@ object CarHotspotStartMain {
     private fun staticInt(type: Class<*>, field: String): Int =
         type.getDeclaredField(field).get(null) as Int
 
+    /** Prefer the tethering service when it exists, even if this firmware still reports API 29. */
+    private fun stopTethering(): String {
+        if (service("tethering") != null) return stopWithTetheringManager()
+        return stopWithConnectivity()
+    }
+
+    private fun stopWithTetheringManager(): String {
+        val connector = service("tethering") ?: return "unsupported"
+        val managerType = Class.forName("android.net.TetheringManager")
+        val manager = managerType.getDeclaredConstructor(Context::class.java, Supplier::class.java)
+            .apply { isAccessible = true }
+            .newInstance(ShellContext(), Supplier<IBinder> { connector })
+        val method = managerType.methods.firstOrNull {
+            it.name == "stopTethering" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
+        } ?: return "unsupported"
+        method.invoke(manager, TETHERING_WIFI)
+        return "ok"
+    }
+
+    private fun stopWithConnectivity(): String {
+        val binder = service("connectivity") ?: return "unsupported"
+        val service = Class.forName("android.net.IConnectivityManager\$Stub")
+            .getMethod("asInterface", IBinder::class.java).invoke(null, binder) ?: return "unsupported"
+        val withPackage = service.javaClass.methods.firstOrNull {
+            it.name == "stopTethering" && it.parameterTypes.contentEquals(arrayOf(
+                Int::class.javaPrimitiveType, String::class.java))
+        }
+        if (withPackage != null) {
+            withPackage.invoke(service, TETHERING_WIFI, SHELL_PACKAGE)
+            return "ok"
+        }
+        val plain = service.javaClass.methods.firstOrNull {
+            it.name == "stopTethering" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
+        } ?: return "unsupported"
+        plain.invoke(service, TETHERING_WIFI)
+        return "ok"
+    }
+
     private fun startWithConnectivity(): String {
         val binder = service("connectivity") ?: return "unsupported"
         val service = Class.forName("android.net.IConnectivityManager\$Stub")
@@ -244,6 +289,17 @@ object CarHotspotStartMain {
         val quoted = "'" + apk.replace("'", "'\"'\"'") + "'"
         return "CLASSPATH=$quoted app_process /system/bin ${CarHotspotStartMain::class.java.name}"
     }
+
+    fun stopCommand(apk: String): String = "${command(apk)} $STOP_COMMAND"
+
+    /** The stop helper's reply, or null when its protocol line is missing. */
+
+    fun parseStop(output: String?): String? {
+        val prefix = "$STOP_HEADER|"
+        return output?.lineSequence()?.map(String::trim)?.lastOrNull { it.startsWith(prefix) }?.removePrefix(prefix)
+    }
+
+    fun stopAccepted(reply: String?): Boolean = reply == "ok"
 
     /** The helper's reply, or null when its protocol line is missing; other output is ignored. */
     fun parse(output: String?): String? {
