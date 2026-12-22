@@ -197,6 +197,7 @@ class CarPlayController(
     private val clearPairRecord: () -> Unit = {},
     private val locationProvider: Iap2LocationProvider? = null,
     private val vehicleStatusProvider: com.shilapi.xcertplay.transport.VehicleStatusProvider? = null,
+    private val hotspotAccessibilityBounce: com.shilapi.xcertplay.network.HotspotAccessibilityBounce? = null,
 ) : Closeable {
     init {
         require(!config.locationReportingEnabled || locationProvider != null) {
@@ -2754,6 +2755,7 @@ class CarPlayController(
                 isCancelled = { isStaleWirelessRun(generation) },
                 preferredInterface = config.manualHotspotInterface,
                 carPlayConnected = { activeSession != null },
+                accessibilityBounce = hotspotAccessibilityBounce,
             )
         }
         synchronized(wirelessResourceLock) {

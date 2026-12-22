@@ -4,12 +4,18 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * An accessibility service to automatically check "Always allow / Use by default"
@@ -20,9 +26,21 @@ class UsbAutoConfirmService : AccessibilityService() {
     private var lastClickTime = -DEBOUNCE_MILLIS
     private var usbWindowId: Int? = null
     private var ignoredWindowId: Int? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onServiceConnected() {
+        running = this
+        if (bounceArmed()) pollHotspotBounce()
+    }
+
+    override fun onDestroy() {
+        if (running === this) running = null
+        super.onDestroy()
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        inspectHotspotBounce()
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val className = event.className?.toString()
             usbWindowId = if (isSystemUsbWindow(event.packageName?.toString(), className)) {
@@ -73,6 +91,26 @@ class UsbAutoConfirmService : AccessibilityService() {
     }
 
     override fun onInterrupt() { usbWindowId = null }
+
+    internal fun inspectHotspotBounce() {
+        val session = bounce.get() ?: return
+        if (session.finished.get()) return
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
+        try {
+            val pkg = root.packageName?.toString()
+            if (pkg != session.settingsPackage) return
+            session.onWindow(root)
+        } finally {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+    }
+
+    internal fun pollHotspotBounce() {
+        if (bounce.get() == null) return
+        inspectHotspotBounce()
+        mainHandler.postDelayed({ pollHotspotBounce() }, 250L)
+    }
 
     private fun visit(node: AccessibilityNodeInfo, depth: Int = 0, action: (AccessibilityNodeInfo) -> Boolean): Boolean {
         if (depth > 32) return false
@@ -149,6 +187,40 @@ class UsbAutoConfirmService : AccessibilityService() {
             ComponentName("com.byd.systemsettings", "com.byd.systemsettings.accessibility.AccessibilityMainActivity"),
             ComponentName("com.android.settings", "com.android.settings.Settings\$AccessibilitySettingsActivity"),
         )
+
+        @Volatile private var running: UsbAutoConfirmService? = null
+        private val bounce = AtomicReference<HotspotBounceSession?>()
+
+        fun bounceArmed(): Boolean = bounce.get() != null
+
+        fun armHotspotBounce(settingsPackage: String) {
+            bounce.set(HotspotBounceSession(settingsPackage))
+            running?.mainHandler?.post { running?.pollHotspotBounce() }
+        }
+
+        fun disarmHotspotBounce() {
+            bounce.getAndSet(null)?.finished?.set(true)
+        }
+
+        fun awaitHotspotBounce(
+            deadline: Long,
+            cancelled: () -> Boolean,
+            hotspotOn: () -> Boolean?,
+            log: (String) -> Unit,
+        ): Boolean {
+            val session = bounce.get() ?: return false
+            session.log = log
+            session.hotspotOn = hotspotOn
+            while (System.nanoTime() < deadline && !cancelled() && !session.finished.get()) {
+                session.latch.await(200, TimeUnit.MILLISECONDS)
+            }
+            if (!session.finished.get()) {
+                log("hotspot bounce: accessibility timed out")
+                session.dumpIfNeeded(log)
+                session.finished.set(true)
+            }
+            return session.succeeded.get()
+        }
 
         fun openSettings(context: Context): Boolean =
             (listOf(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) + ACCESSIBILITY_SCREENS.map { Intent().setComponent(it) })

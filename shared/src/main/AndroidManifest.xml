@@ -46,6 +46,12 @@
         <intent>
             <action android:name="com.android.settings.WIFI_TETHER_SETTINGS" />
         </intent>
+        <intent>
+            <action android:name="android.settings.TETHER_SETTINGS" />
+        </intent>
+        <intent>
+            <action android:name="android.settings.WIRELESS_SETTINGS" />
+        </intent>
     </queries>
 
     <application android:usesCleartextTraffic="true">

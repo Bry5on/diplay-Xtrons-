@@ -138,10 +138,12 @@ internal object PlatformTetheringStart {
         "Landroid/net/IConnectivityManager",
         "Landroid/net/ConnectivityManager;->mService",
         "Landroid/os/ServiceManager;",
+        "Landroid/net/TetheringManager",
+        "Landroid/net/wifi/WifiManager;->stopSoftAp",
     )
 
     /** Meta-reflection reaches VMRuntime.setHiddenApiExemptions on Android 9 and 10 only. */
-    private fun exemptHiddenApis(): Boolean = runCatching {
+    internal fun exemptHiddenApis(): Boolean = runCatching {
         val forName = Class::class.java.getDeclaredMethod("forName", String::class.java)
         val getDeclaredMethod = Class::class.java.getDeclaredMethod(
             "getDeclaredMethod", String::class.java, arrayOf<Class<*>>()::class.java)

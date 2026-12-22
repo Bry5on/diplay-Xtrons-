@@ -5733,6 +5733,7 @@ open class CarPlayHostActivity : ComponentActivity() {
             } else {
                 null
             },
+            hotspotAccessibilityBounce = HotspotAccessibilityRecovery(applicationContext),
         )
         controller = next
         resetSidePanel() // a new session starts without the side panel

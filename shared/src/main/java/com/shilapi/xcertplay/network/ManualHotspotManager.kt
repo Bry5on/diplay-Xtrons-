@@ -38,6 +38,7 @@ class ManualHotspotManager(
     private val isCancelled: () -> Boolean = { false },
     private val preferredInterface: String? = null,
     private val carPlayConnected: () -> Boolean = { false },
+    private val accessibilityBounce: HotspotAccessibilityBounce? = null,
 ) : WirelessHotspotManager {
     private val appContext = context.applicationContext
     private val interfaces = ManualHotspotInterfaces(appContext, onDiagnostic, preferredInterface)
@@ -188,9 +189,7 @@ class ManualHotspotManager(
             if (!HotspotBouncePolicy.shouldBounce(wedged, bounced, carPlayConnected())) throw failure
             bounced = true
             onDiagnostic("hotspot bounce: wlan0 stayed interface_down while tethered; stopping tethering once")
-            val stopped = stopTetheringOnce()
-            onDiagnostic("hotspot bounce: stop result=$stopped")
-            restartAfterBounce(stopped)
+            recoverWedgedHotspot()
             try {
                 val selected = ready(WirelessStartupPolicy.HOTSPOT_READY_MILLIS)
                 onDiagnostic("hotspot bounce: wlan0 up=true iface=${selected.name} index=${selected.index}")
@@ -203,8 +202,36 @@ class ManualHotspotManager(
         }
     }
 
+    private fun recoverWedgedHotspot() {
+        val silentCalled = PlatformTetheringStop.stop(appContext, onDiagnostic)
+        val silentOff = silentCalled && waitUntilHotspotOff()
+        onDiagnostic("hotspot bounce: silent stop result=$silentOff")
+        if (silentOff) {
+            val started = CarHotspotTethering.enable(
+                appContext,
+                isCancelled = { closed || isCancelled() },
+                timeoutMillis = WirelessStartupPolicy.HOTSPOT_READY_MILLIS,
+                log = onDiagnostic,
+            )
+            onDiagnostic("hotspot bounce: restart result=${started.diagnostic}")
+            if (started != CarHotspotTethering.Result.READY && CarHotspotStatus.isEnabled(appContext) == false) {
+                restartAfterBounce(stopped = true)
+            }
+            return
+        }
+        val uiRecovered = accessibilityBounce?.recover(
+            timeoutMillis = 14_000L,
+            cancelled = { closed || isCancelled() },
+            log = onDiagnostic,
+        ) == true
+        onDiagnostic("hotspot bounce: accessibility result=$uiRecovered")
+        if (uiRecovered && CarHotspotStatus.isEnabled(appContext) == true) return
+        val stopped = stopTetheringOnce()
+        onDiagnostic("hotspot bounce: stop result=$stopped")
+        restartAfterBounce(stopped)
+    }
+
     private fun stopTetheringOnce(): Boolean {
-        if (PlatformTetheringStop.stop(appContext, onDiagnostic) && waitUntilHotspotOff()) return true
         return runCatching {
             val adb = LocalAdb(AdbKeys.load(appContext))
             adb.use {
